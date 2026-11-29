@@ -1,10 +1,33 @@
+/*
+ * BuRN native runtime
+ * -------------------
+ *
+ * The backup parser enters this image at $8D4E.  The linker fixes the image at
+ * $8D4E..$90FE so the next allocation can start with its length word at $90FF
+ * and its body at $9101.  Several addresses in the first 0x49 bytes are the
+ * published CrASH ABI; padding and code placement there are therefore part of
+ * the interface, not cosmetic layout.
+ *
+ * BuRN never copies a target into anonymous SafeRAM.  It either exchanges a
+ * zero-policy program with the bytes at $9101 while retaining the OS edit
+ * context, or uses _DelMem/_InsertMem to move a free-policy allocation to the
+ * same execution boundary.  See ARCHITECTURE.md for the complete state and
+ * stack contracts.
+ */
+
+/* The BURN program allocation begins at $8D24.  Its length word describes the
+   parser prefix plus this native image; the first native byte is at $8D4E. */
 .equ ANCHOR_LEN_WORD,  0x8D24
 .equ ANCHOR_OLD_LEN,   0x03DD
 .equ ANCHOR_FINAL_LEN, 0x03D9
+
+/* Fixed execution boundary immediately following BURN. */
 .equ TARGET_BASE,      0x90FF
 .equ TARGET_CONTENT,   0x9101
 .equ RAW_ENTRY,        0x9104
 
+/* Conserved TI-82 RAM variables.  FPS is the top of user allocations and OPS
+   is the bottom of the floating-point stack; free RAM is OPS-FPS+1. */
 .equ tempMem,          0x8D0A
 .equ FPBase,           0x8D0C
 .equ FPS,              0x8D0E
@@ -15,6 +38,7 @@
 .equ curCol,           0x800D
 .equ grafCurs,         0x8215
 
+/* IY-relative OS flags.  Names and casing follow the repository's RAM equates. */
 .equ editFlags,        1
 .equ editOpen,         2
 .equ apdFlags,         8
@@ -26,10 +50,16 @@
 .equ textInverse,      3
 .equ textWrite,        7
 
+/* Three assembled bodies cover the six supported ROMs.  The default is useful
+   for direct assembly, while the Makefile always selects a profile explicitly. */
 .ifndef BURN_ROM_PROFILE
 .equ BURN_ROM_PROFILE, 1900
 .endif
 
+/* ROM entry points are profile data.  RAM layout and the public shell ABI are
+   conserved, but TI moved OS routines in 19.0 and again in 19.006.
+   ROM_MEMCHK is retained as named profile data for compatibility diagnostics;
+   BuRN shapes FPS/OPS but does not spend runtime bytes calling it itself. */
 .if BURN_ROM_PROFILE == 1900
 .equ ROM_GET_CSC,      0x01D4
 .equ ROM_FORCE_CMD,    0x033C
@@ -83,13 +113,18 @@
 .equ KEY_ENTER,        0x09
 .equ KEY_CLEAR,        0x0F
 
+/* The LCD has eight text rows; the menu intentionally reserves two and shows
+   the selected item plus five successors.  Seven bytes is the largest mover
+   buffer that fits in the parser-visible fixed-ABI gap at $8D51. */
 .equ PAGE_ROWS,        6
 .equ MOVE_CHUNK,       7
 .section .text, "ax"
 .global burn_start
 .global burn_end
 
-/* The preserved BASIC parser exploit enters the native shell at $8D4E. */
+/* The preserved BASIC parser exploit enters the native shell at $8D4E.  Keep
+   the first instruction an unconditional jump: bytes immediately after it are
+   scratch/state and are not executable startup code. */
 burn_start:
     jp shell_main
 
@@ -97,8 +132,9 @@ burn_start:
 move_buffer:                   /* $8D51..$8D57: 7 bytes owned by BuRN */
 .space MOVE_CHUNK,0
 move_buffer_end:
-.equ display_index, move_buffer+1
+.equ display_index, move_buffer+1 /* Menu-only alias; relocation is inactive. */
 
+/* CrASH CP_HL_BC: compute HL-BC flags while returning the original HL. */
 compare_hl_bc:
     push hl
     or a
@@ -116,17 +152,20 @@ random_7bit:
     srl a
     ret
 
-/* BuRN's live allocation makes the OS key handler safe; retain CrASH's
-   documented key-scan reset before entering it. */
+/* CrASH CR_KHAND: BuRN's live allocation makes the OS key handler safe;
+   retain the documented key-scan reset before entering it.  Tail-jumping also
+   preserves the caller's return address and the OS routine's result. */
 cr_khand_runtime:
     res 4,(iy+9)
     jp ROM_KEY_HAND
 
+/* Fill only the unused bytes before the first published ABI object. */
 .if (0x8D70 - 0x8D4E - (. - burn_start)) > 0
 .space 0x8D70 - 0x8D4E - (. - burn_start), 0
 .endif
 
-/* CrASH 1.6 public state and fixed-entry ABI retained for compatible code. */
+/* CrASH 1.6 public state and fixed-entry ABI retained for compatible code.
+   Programs address these locations directly, so none may move. */
 
 apd_free:                      /* $8D70 */
     .word 0x0300
@@ -138,8 +177,10 @@ crash_ver:                     /* $8D73 */
 rom_call_entry:                /* $8D74 */
     jp rom_call_dispatch
 
-/* Preserve the registers touched by the OS copy; its implementation leaves IX
-   alone, matching CrASH's documented AF/BC/DE/HL/IX preservation contract. */
+/* CR_GRBCopy implementation.  Preserve the registers touched by the OS copy;
+   its implementation leaves IX alone, matching CrASH's documented
+   AF/BC/DE/HL/IX preservation contract.  The code occupies a published-entry
+   gap that a normal control path cannot reach. */
 graph_copy:                    /* $8D77..$8D86: unreachable fixed-ABI gap */
     push af
     push bc
@@ -164,6 +205,7 @@ classic_patch_calls:
 
 exit_2_tios:                   /* $8D88 */
     jp target_forced_exit
+/* The following four stubs keep their historical three-byte spacing. */
 rand_entry:                    /* $8D8B */
     jp random_7bit
 cp_hl_bc_entry:                /* $8D8E */
@@ -174,9 +216,14 @@ grb_copy_entry:                /* $8D94 */
     jp graph_copy
 
 /*
- * Dynamic dispatcher for the pre-19.0 SDK call offsets exercised here.
- * Main AF/BC/DE/HL reach the ROM routine unchanged; alternate registers are
- * private scratch.  The double-RET stack shape avoids modifying shell code.
+ * Inline ROM_CALL dispatcher.
+ *
+ * A program emits "call $8D74" followed by a 16-bit SDK address.  The first
+ * return address therefore points at that inline word.  We remove it, read and
+ * translate the operand into DE, then push the address after the word followed
+ * by the native ROM target.  The final RET enters the ROM; its RET returns to
+ * the instruction following the inline operand.  Main AF/BC/DE/HL reach the
+ * ROM routine unchanged because all dispatcher work uses the alternate set.
  */
 rom_call_dispatch:
     ex af,af'
@@ -188,6 +235,8 @@ rom_call_dispatch:
     inc hl
     push hl
 .if BURN_ROM_PROFILE == 1900
+    /* ROM 19.0 inserted 0x1A bytes at $050B.  Calls below the insertion retain
+       their SDK address; calls at or above it receive that single delta. */
     ld hl,0xFAF5              /* -$050B: carry iff the SDK address is >= $050B */
     add hl,de
     jr nc,.rom_target_ready
@@ -225,6 +274,7 @@ rom_call_dispatch:
     dec a
     jr nz,.rom_target_ready_19006
 .rom_find_range:
+    /* Each page table is descending.  Select the first threshold <= E. */
     ld a,e
     cp (hl)
     inc hl
@@ -232,6 +282,8 @@ rom_call_dispatch:
     inc hl
     jr .rom_find_range
 .rom_range_found:
+    /* Reconstruct the compact 16-bit delta.  Encoded low-byte bit 7 selects
+       high byte 2 for +$0295; every other range uses high byte 1. */
     ld l,(hl)
     ld a,l
     rlca
@@ -249,14 +301,15 @@ rom_call_dispatch:
     /* CrASH's documented ROM_CALL operands are native on ROMs 15.0..18.0. */
     .space 11,0               /* Keep all non-public shell labels aligned with 19.0. */
 .endif
+    /* Stack after these pushes: [native target, inline continuation, caller]. */
     push de
     exx
     ex af,af'
     ret
 
 .if BURN_ROM_PROFILE == 19006
-/* Descending low-byte thresholds and 16-bit delta low bytes.  Bit 7 marks the
-   sole $0295 delta; unmarked entries have a high delta byte of one. */
+/* Descending low-byte thresholds and encoded delta low bytes.  The terminal
+   zero threshold makes every in-scope page lookup total. */
 .rom_ranges_37:
     .byte 0xC8,0x39, 0xB0,0x95, 0x00,0x45
 .rom_ranges_38:
@@ -264,10 +317,12 @@ rom_call_dispatch:
 .rom_ranges_39:
     .byte 0x24,0x63, 0x00,0x57
 
-/* Scan exactly the still-unconsumed Ash body bytes supplied by the bounded
-   comment parser.  Like SNG's compatibility loader this is a linear byte
-   scan, so data may look like an opcode, but operand reads never cross the
-   allocation: fewer than three bytes means no complete CALL remains. */
+/* ROM 19.006 Ash direct-call compatibility.  Scan exactly the still-unconsumed
+   body bytes supplied by the bounded name parser.  Like SNG's compatibility
+   loader this is a linear byte scan, so data may look like an opcode, but
+   operand reads never cross the allocation: fewer than three bytes means no
+   complete CALL remains.  Only opcode $CD is patched; conditional CALLs are
+   deliberately left untouched. */
 .ash_patch_check:
     jr nz,.ash_scan_byte
     ld a,c
@@ -280,6 +335,8 @@ rom_call_dispatch:
     cp 0xCD
     jr nz,.ash_continue
 .ash_call_operand:
+    /* Operands $01B8/$01C7/$01D4 move by +$1F.  $07F3 moves to $083A
+       (+$47).  These are KEY_READ, STORE_KEY, GET_KEY and DISP_DELAY. */
     inc hl
     ld a,(hl)
     dec hl
@@ -312,10 +369,15 @@ rom_call_dispatch:
 .endif
 
 shell_main:
+    /* Native entry may follow a held-Enter parser launch.  Turn off the run
+       indicator immediately and exclude interrupts while normalizing BURN's
+       own allocation for the first time. */
     call ROM_RUN_INDIC_OFF
     di
 
-    /* Stock CrASH has four unused tail bytes; remove them once to own $8D24..$90FE. */
+    /* Stock CrASH has four unused tail bytes.  Delete them exactly once so
+       BURN ends at $90FE and $90FF becomes a real allocation boundary.  Any
+       third length indicates an incompatible/corrupt installation. */
     ld hl,(ANCHOR_LEN_WORD)
     ld de,ANCHOR_FINAL_LEN
     or a
@@ -332,6 +394,8 @@ shell_main:
     ld (ANCHOR_LEN_WORD),hl
 
 .anchor_ready:
+    /* Menu state is per invocation; compatible targets may return here, but a
+       fresh BASIC launch always begins with the first catalog entry. */
     ei
     xor a
     ld (selected_index),a
@@ -339,6 +403,7 @@ shell_main:
 menu_refresh:
     call draw_menu
 .if BURN_ROM_PROFILE == 19006
+    /* The size-specialized 19.006 build exits on an empty/out-of-range catalog. */
     jp nc,shell_exit
 .else
     jr c,menu_key_loop
@@ -352,9 +417,11 @@ menu_refresh:
 .endif
 
 menu_key_loop:
-    /* The ROM interrupt handler advances its APD timers only while this bit is set. */
+    /* Inhibit APD only while the menu owns execution.  EI/HALT lets the CPU
+       sleep between interrupts instead of busy-polling the keyboard. */
     res apdAble,(iy+apdFlags)
 .release:
+    /* Debounce: wait through interrupt wakes until all keys are released. */
     ei
 menu_release_idle_halt:
     halt
@@ -362,6 +429,7 @@ menu_release_idle_halt:
     or a
     jr nz,.release
 .press:
+    /* Then wait for the next nonzero scan code. */
     ei
 menu_idle_halt:
     halt
@@ -375,6 +443,8 @@ menu_idle_wake:
     jp z,shell_exit
     cp KEY_ENTER
     jp z,launch_selected
+    /* Key codes are sparse.  After ruling out Clear/Enter, subtract into the
+       two supported navigation values and ignore everything else. */
     ld hl,selected_index
     dec a
     jr z,.down
@@ -384,7 +454,8 @@ menu_idle_wake:
 .redraw:
     jr menu_refresh
 .down:
-    /* draw_menu leaves curRow equal to the number of visible entries. */
+    /* draw_menu leaves curRow equal to the number of visible entries.  One row
+       means there is no compatible successor, so selection cannot advance. */
     ld a,(curRow)
     dec a
     jr z,menu_key_loop
@@ -398,6 +469,8 @@ menu_idle_wake:
     jr .redraw
 
 draw_menu:
+    /* Drawing must not overwrite textShadow: the shell uses the LCD directly
+       and owns the saved-home image only when it explicitly exits. */
     res appTextSave,(iy+appFlags)
     res textWrite,(iy+sGrFlags)
     res textInverse,(iy+textFlags) /* Always render black on white. */
@@ -406,6 +479,8 @@ draw_menu:
     ld (curRow),hl
     ld a,'>'
     call ROM_PUT_C
+    /* The first row is always the selected item.  Subsequent rows are found by
+       ordinal rather than by retaining a VAT pointer across OS calls. */
     ld a,(selected_index)
     ld (display_index),a
     call find_nth_compatible
@@ -444,10 +519,12 @@ draw_menu:
 
 .draw_entry:
 .if BURN_ROM_PROFILE != 19006
+    /* Class 0 is raw and uses its VAT name.  Classes 1/2 are named headers. */
     or a
     jr nz,.classic_comment
 .endif
 
+    /* VAT program names are stored backwards below the length byte. */
     dec hl
     dec hl
     dec hl
@@ -463,7 +540,7 @@ draw_menu:
 .if BURN_ROM_PROFILE != 19006
 .classic_comment:
     ex de,hl                    /* Finder returns the allocation in DE. */
-    ld de,5
+    ld de,5                     /* length word + 3-byte header */
     add hl,de                    /* Bounded user RAM keeps carry clear. */
     ld b,14
 .comment_loop:
@@ -483,10 +560,16 @@ draw_menu:
 .endif
 
 /*
- * Find compatible program A in descending-VAT order.  Carry is set on success;
- * HL returns its VAT type-byte address, DE its allocation pointer, and A
- * returns 0 raw, 1 for a byte-zero classic header, and 2 for any nonzero
- * classic RAM-policy byte.
+ * Find compatible program ordinal A in descending-VAT order.
+ *
+ * Carry is set on success; HL returns its VAT type-byte address, DE its
+ * allocation pointer, and A returns the launch class:
+ *   0 = raw FE 82 0F (always free-policy),
+ *   1 = CrASH/Ash header with policy byte zero,
+ *   2 = CrASH/Ash header with policy byte nonzero.
+ *
+ * The ordinal is over compatible programs only.  Every lookup starts again at
+ * symTable because relocation and OS edit calls can move VAT and data entries.
  */
 find_nth_compatible:
     ld c,a
@@ -494,11 +577,15 @@ find_nth_compatible:
 .scan_entry:
     ld de,(pTemp)
 .if BURN_ROM_PROFILE == 19006
+    /* 19.006 saves bytes by trusting the OS-generated VAT and needs only the
+       exact bottom sentinel. */
     or a
     sbc hl,de
     jr z,.not_found
     add hl,de
 .else
+    /* Other profiles reject a header that crosses pTemp or cannot contain the
+       five bytes required by a program VAT entry. */
     push hl
     or a
     sbc hl,de
@@ -522,7 +609,8 @@ find_nth_compatible:
     cp 0x06
     jr nz,.next_entry
 .program_type:
-
+    /* Program/protected-program VAT entries carry a big-endian data pointer in
+       the two bytes immediately below the type byte. */
     push hl
     dec hl
     ld e,(hl)
@@ -554,6 +642,7 @@ find_nth_compatible:
 
 .found:
 .if BURN_ROM_PROFILE != 19006
+    /* Classification may consume DE; reload the selected allocation pointer. */
     dec hl
     ld e,(hl)
     dec hl
@@ -568,7 +657,9 @@ find_nth_compatible:
     or a
     ret
 
-/* Return the previous variable's type-byte address from the current one in HL. */
+/* Return the previous variable's type-byte address from the current one in HL.
+   Program-like variable types 5, 6 and 11 have a counted variable-length name;
+   other VAT entries use the fixed six-byte backwards stride. */
 previous_vat_header:
     ld a,(hl)
     and 0x0F
@@ -610,10 +701,20 @@ previous_vat_header:
     ret
 .endif
 
-/* Validate marker, bounded NUL, and at least one target body byte. */
+/*
+ * Classify the allocation whose length word is in DE.
+ *
+ * Validation is entirely bounded by the allocation and FPS: the length word,
+ * marker, optional NUL-terminated name/comment, and at least one code byte must
+ * all exist.  This prevents menu rendering and launch scanning from wandering
+ * into the next variable or free RAM.  Carry means valid and A carries the
+ * class documented above.
+ */
 classify_candidate:
     ex de,hl
 .if BURN_ROM_PROFILE != 19006
+    /* The source must be at/above $90FF so an overlapping exchange or backwards
+       allocator move never crosses into BURN itself. */
     push hl
     ld de,TARGET_BASE
     or a
@@ -626,6 +727,7 @@ classify_candidate:
     ld b,(hl)
     inc hl
     push hl
+    /* Require allocation end = data+2+length to be no higher than FPS. */
     ld de,(FPS)
     ex de,hl
     or a
@@ -641,6 +743,7 @@ classify_candidate:
     cp 4
     jr c,.invalid
 .minimum_size_ok:
+    /* Raw header: FE 82 0F, immediately followed by executable code. */
     ld a,(hl)
     inc hl
     cp 0xFE
@@ -657,6 +760,7 @@ classify_candidate:
     ret
 
 .try_crash:
+    /* CrASH: D5 policy 11; Ash 3.0: D9 policy 30. */
     ld d,0x11
     cp 0xD5
     jr z,.classic_marker
@@ -674,6 +778,8 @@ classify_candidate:
     dec bc
     dec bc
 .scan_comment:
+    /* CPIR clears P/V only when BC reaches zero.  A NUL in the final byte is
+       rejected because the layout would contain no executable body. */
     xor a
     cpir
     ret po                     /* Reject missing/final NUL with carry still clear. */
@@ -682,7 +788,7 @@ classify_candidate:
 .endif
     xor a
     cp e
-    adc a,1
+    adc a,1                    /* policy 0 -> class 1; nonzero -> class 2 */
     scf
     ret
 .invalid_pop:
@@ -692,18 +798,22 @@ classify_candidate:
     ret
 
 launch_selected:
+    /* Re-resolve the selection at launch time; no menu-time pointer is trusted. */
     ld a,(selected_index)
     call find_nth_compatible
     jp nc,shell_fail
-    /* Raw and byte-nonzero classic programs request BuRN's free-RAM launch.
-       A byte-zero classic header retains the valid CrASH program-edit context. */
+    /* DEC maps class 1 (zero-policy) to A=0/Z=1.  Raw class 0 becomes $FF and
+       class 2 becomes 1; both are free-policy.  AF is later stacked so this
+       single value selects all return paths without a separate state byte. */
     dec a
 .if BURN_ROM_PROFILE == 19006
     jr nz,.close_target_edit
 
-    /* Keep the real edit context for zero-policy programs and reverse BuRN's
-       overlapping exchange before returning control to TI-OS. */
+    /* Keep the real edit context for a zero-policy target.  Its body is
+       exchanged with the execution window, then exchanged back on return. */
     push hl                     /* Stable VAT header below length and policy. */
+    /* An occupied CrASH context has no advertised free RAM: collapse FPS onto
+       OPS+1 before dispatch. */
     ld hl,(OPS)
     inc hl
     ld (FPBase),hl
@@ -749,6 +859,9 @@ launch_selected:
 .endif
 .close_target_edit:
 .if BURN_ROM_PROFILE != 19006
+    /* Free-policy stack base, bottom to top: VAT header, policy, temporary VAT
+       copy.  ROM_CLOSE_EDIT may move allocations, so only the stable header is
+       retained and its data pointer is reloaded afterward. */
     push hl                     /* Retain the VAT header below the launch policy. */
     push af                     /* $FF raw, 1 for a byte-nonzero classic header. */
     push hl
@@ -758,6 +871,7 @@ launch_selected:
        allocation pointer from its VAT header.  On 19.006, re-find the selected
        entry instead of assuming the pre-close header/pointer pair is current. */
 .if BURN_ROM_PROFILE == 19006
+    /* This profile trades code size for a fresh ordinal lookup. */
     ld a,(selected_index)
     call find_nth_compatible
     push hl                     /* Retain the stable VAT header below policy. */
@@ -776,6 +890,8 @@ launch_selected:
     push hl                     /* Keep it below the mover's remaining length. */
 .endif
 .target_edit_ready:
+    /* Relocation mutates allocation geometry and must be atomic with respect to
+       the ROM interrupt handler. */
     di
 
     ex de,hl                    /* HL=allocation, DE=VAT pointer-high byte. */
@@ -792,8 +908,9 @@ launch_selected:
     add hl,bc
 
     /* Move from the allocation's fixed end towards its length word.  Deleting
-       the current tail and inserting it at TARGET_BASE leaves that end address
-       unchanged while prepending chunks in their original order. */
+       a tail chunk and inserting the same size at TARGET_BASE leaves the source
+       end fixed while prepending chunks in original order.  Include the two-
+       byte length word so the final allocation begins exactly at $90FF. */
     ld c,(hl)
     inc hl
     ld b,(hl)
@@ -805,6 +922,8 @@ launch_selected:
     push bc
 
 .move_loop:
+    /* Stack top is the number of bytes still to move.  The final iteration may
+       use 1..6 bytes; otherwise every transaction is MOVE_CHUNK bytes. */
     pop hl
     ld bc,MOVE_CHUNK
     or a
@@ -817,6 +936,7 @@ launch_selected:
     /* H is already zero because the remainder is smaller than MOVE_CHUNK. */
     ld l,b
 .chunk_ready:
+    /* Copy the next source tail into the only BuRN-owned scratch buffer. */
     push hl
     push bc
     ld hl,(source_ptr)
@@ -829,6 +949,8 @@ launch_selected:
     pop hl
     pop de
     push de
+    /* Deletion creates exactly the space consumed by the matching insertion,
+       so the algorithm works even when _MemChk reports very little free RAM. */
     call ROM_DEL_MEM
 
     pop hl
@@ -851,6 +973,8 @@ launch_selected:
     jr .move_loop
 
 .move_done:
+    /* The first scratch byte is parser-visible and must be zero before a later
+       BASIC launch.  A is necessarily zero when the remaining count reaches 0. */
     ld (move_buffer),a
     /* Program VAT pointers are high byte then low byte immediately below type. */
     pop hl
@@ -859,6 +983,7 @@ launch_selected:
     ld (hl),0xFF
 
 .target_positioned:
+    /* Resolve the executable entry from the live image at $9101. */
 .if BURN_ROM_PROFILE == 19006
     ld hl,RAW_ENTRY
     ld a,(TARGET_CONTENT)
@@ -881,6 +1006,8 @@ launch_selected:
     dec bc
     dec bc
     dec bc
+    /* Search the already-validated CrASH/Ash name again to derive the code
+       address.  BC starts at body length minus the three header bytes. */
     xor a
     cpir
 .if BURN_ROM_PROFILE == 19006
@@ -891,10 +1018,14 @@ launch_selected:
     inc a                      /* Preserve the later classic-initializer NZ test. */
 
 .launch:
+    /* Construct a RET-based indirect call without clobbering target registers:
+       push BuRN's return PC, then the target PC; target_call's RET consumes the
+       latter and a target RET consumes the former. */
     res textWrite,(iy+sGrFlags)
     ld de,.target_return
     push de
     push hl
+    /* Z is set only for raw programs.  CrASH/Ash also clear cursor state. */
     jr z,zero_general_registers
 
 classic_init_start:
@@ -924,6 +1055,8 @@ zero_remaining_registers:
     pop ix
 classic_init_end:
 target_ready:
+    /* Interrupts were disabled during allocator operations.  Programs inherit
+       the normal enabled state expected by CrASH and Ash software. */
     ei
 target_call:
     ret
@@ -938,16 +1071,23 @@ target_forced_exit:
     cp TARGET_CONTENT >> 8
     jr nc,.pop_target_frame
 .if BURN_ROM_PROFILE != 19006
+    /* Unlike 19.006, normal raw/zero-policy returns can re-enter the menu on
+       these profiles.  A forced exit must use the separate home-only decoder. */
     jr .forced_return
 .endif
 .target_return:
+    /* Launch stack immediately below BuRN's return address:
+       zero-policy: [policy AF, length BC, VAT HL]
+       free-policy: [policy AF, VAT header HL]
+       The profile branch below consumes exactly its matching shape. */
     pop af
 .if BURN_ROM_PROFILE == 19006
     /* The saved policy also preserves Z: set only for byte-zero headers. */
     jr z,.restore_after_exit
-    pop hl
-/* Rotate the executed allocation behind every intervening allocation without
-   requiring free scratch RAM. */
+    pop hl                       /* Stable VAT header -> data-pointer field. */
+/* 19.006 inlines the vacater here to fit its different return topology.  Rotate
+   the executed allocation behind every intervening allocation without free
+   scratch RAM, then force the TI-OS home context for every target. */
 vacate_target:
     dec hl
     dec hl
@@ -958,6 +1098,7 @@ vacate_target:
     push bc
     push bc
 .rotate_chunk:
+    /* BC becomes min(remaining allocation bytes, MOVE_CHUNK). */
     pop hl
     ld bc,MOVE_CHUNK
     or a
@@ -968,6 +1109,8 @@ vacate_target:
     ld b,h
     ld l,b
 .vacate_chunk_ready:
+    /* Remove bytes from $90FF and append them at FPS.  Repeating this rotates
+       the target past all intervening allocations while preserving its body. */
     push hl
     push bc
     ld hl,TARGET_BASE
@@ -992,6 +1135,7 @@ vacate_target:
     pop hl
     ld hl,(FPS)
     pop bc
+    /* New target start = final FPS - original allocation size. */
     sbc hl,bc
     ex de,hl
     pop hl
@@ -1009,6 +1153,9 @@ shell_exit:
 shell_exit_handoff:
     jp ROM_FORCE_CMD
 .restore_after_exit:
+    /* 19.006 does not return directly to the menu.  Restore a zero-policy body
+       to its OS allocation, close the edit context, and take the common clean
+       home-screen handoff. */
     pop bc
     pop hl
     call restore_edit_target
@@ -1016,6 +1163,11 @@ shell_exit_handoff:
     call ROM_CLOSE_EDIT
     jr shell_exit
 .else
+    /* <=19.0 policy encoding after INC/DEC:
+         raw ($FF) -> menu return after normal RET,
+         zero (0)  -> restore and menu return,
+         free (1)  -> vacate and shell exit.
+       A forced EXIT_2_TIOS enters below and always chooses a shell exit. */
     inc a
     jr z,.menu_return
     dec a
@@ -1028,7 +1180,12 @@ shell_exit_handoff:
     jp menu_refresh
 .endif
 
-/* Swap BC bytes between an OS-owned program body at HL and $9101. */
+/* Swap BC bytes between an OS-owned program body at HL and $9101.
+
+   The ranges may overlap, so this is an exchange rather than two bulk copies:
+   each source byte is saved in A, LDI copies the execution-window byte into the
+   allocation, and the saved byte is written back to the window.  P/V from LDI
+   is the loop counter. */
 swap_edit_target:
     ld de,TARGET_CONTENT
 .swap_byte:
@@ -1041,7 +1198,8 @@ swap_edit_target:
     jr .swap_byte
 
 /* Reload a possibly moved allocation through its stable VAT header, restore
-   its content length, then reverse the overlapping exchange. */
+   its content length, then reverse the overlapping exchange.  The VAT pointer
+   is big-endian (high byte first), unlike ordinary Z80 little-endian words. */
 restore_edit_target:
     dec hl
     ld e,(hl)
@@ -1053,7 +1211,8 @@ restore_edit_target:
     ld (hl),b
     inc hl
 
-/* Reverse direction is required on return because the two ranges overlap. */
+/* Reverse direction is required on return because the two ranges overlap; a
+   forward exchange could overwrite bytes that have not yet been restored. */
 swap_edit_target_back:
     ex de,hl
     ld hl,TARGET_CONTENT-1
@@ -1080,6 +1239,8 @@ swap_edit_target_back:
 
 .if BURN_ROM_PROFILE != 19006
 .forced_return:
+    /* Restore a zero-policy exchanged body; raw and free-policy targets have no
+       exchange to undo and take the vacate/home path instead. */
     pop af
     or a
     jr nz,.clear_and_exit
@@ -1096,6 +1257,8 @@ swap_edit_target_back:
    by the matching insert, so even a program which consumed all free RAM can
    be put away safely. */
 vacate_target:
+    /* HL is the selected VAT type byte.  Preserve the address of its big-endian
+       data pointer and the allocation's original size (length word + body). */
     dec hl
     dec hl
     push hl                     /* VAT data-pointer high byte. */
@@ -1115,6 +1278,8 @@ vacate_target:
     ld b,h
     ld l,b
 .vacate_chunk_ready:
+    /* Delete the current prefix and append it at FPS.  The paired operations
+       have zero net memory demand and the seven-byte buffer preserves content. */
     push hl
     push bc
     ld hl,TARGET_BASE
@@ -1145,6 +1310,7 @@ vacate_target:
        normalizes the context by returning every zero-policy program home. */
     ld (tempMem),hl
     pop bc
+    /* Calculate the rotated allocation's new start and publish it in the VAT. */
     sbc hl,bc
     ex de,hl
     pop hl
@@ -1167,16 +1333,22 @@ shell_exit:
     call ROM_CLR_WINDOW
     call ROM_RUN_INDIC_ON
 shell_exit_handoff:
+    /* Tail-jump: TI-OS owns the stack and screen context from here onward. */
     jp ROM_FORCE_CMD
 .endif
 
 .if BURN_ROM_PROFILE == 19006
+/* 19.006 aliases selected_index with source_ptr[0].  Menu lookup and relocation
+   never run concurrently, so the second byte plus this alias still provide a
+   two-byte mover pointer without spending another byte. */
 source_ptr:
 selected_index:
     .byte 0
     /* source_ptr is a length-two mover slot when the menu is inactive. */
     .byte 0
 .else
+/* Other profiles have three private bytes: one catalog ordinal and one
+   little-endian relocation source pointer. */
 selected_index:
     .byte 0
 source_ptr:
@@ -1184,6 +1356,8 @@ source_ptr:
 .endif
 private_state_end:
 
+/* Every build is padded to the fixed CrASH-sized allocation.  The linker and
+   this assembly-time assertion independently reject overflow or underfill. */
 .if (0x90FF - 0x8D4E - (. - burn_start)) > 0
 .space 0x90FF - 0x8D4E - (. - burn_start), 0
 .endif

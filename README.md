@@ -13,6 +13,9 @@ adapts the known relocated ROM calls used by compatible programs on ROM
 Self-loading Ash programs, which use a different BASIC loader format, are not
 supported.
 
+For the fixed memory map, launch/return state machine, relocation algorithms,
+and CrASH ABI details, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+
 ## Menu and ROM-specific limitations
 
 - The menu displays the selected entry plus the next five compatible programs.
@@ -117,7 +120,8 @@ On TilEm, tests passed against the six TI-82 ROMs: 15.0, 16.0, 17.0, 18.0, 19.0,
   confirmation, relaunch, a clean second game, a non-pinned two-direction
   tunnel path, and a clean second exit;
 - the CrASH public state (`APD_FREE=$0300`, `INT_STATE=0`, `CRASH_VER=$16`),
-  classic launch state, `ROM_CALL`, `EXIT_2_TIOS`, `RAND`, `CP_HL_BC`,
+  classic launch state, `ROM_CALL`, both `CALL` and `JP` forms of
+  `EXIT_2_TIOS`, `RAND`, `CP_HL_BC`,
   `CR_KHAND`, and `CR_GRBCopy` contracts;
 - all 30 documented CrASH, SNG, and Ash 3.0 ROM 19.006 `ROM_CALL`
   translations, plus Ash's four relocated unconditional direct-call operands,
