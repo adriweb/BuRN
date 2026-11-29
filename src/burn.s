@@ -927,6 +927,19 @@ target_ready:
     ei
 target_call:
     ret
+
+target_forced_exit:
+    /* EXIT_2_TIOS permits CALL or JP.  Discard target-side return addresses
+       until BuRN's $90xx return frame is reached; relocated code starts at
+       TARGET_CONTENT ($9101), so every target return has a high byte >= $91. */
+.pop_target_frame:
+    pop hl
+    ld a,h
+    cp TARGET_CONTENT >> 8
+    jr nc,.pop_target_frame
+.if BURN_ROM_PROFILE != 19006
+    jr .forced_return
+.endif
 .target_return:
     pop af
 .if BURN_ROM_PROFILE == 19006
@@ -1065,15 +1078,8 @@ swap_edit_target_back:
     jr vacate_target
 .endif
 
-target_forced_exit:
-    /* EXIT_2_TIOS is a CALL in the CrASH ABI.  Discard its return address and
-       BuRN's target-return address, then restore a byte-zero classic program
-       before leaving.  Raw/free-policy callers have no exchange to restore. */
-    pop hl
-    pop hl
-.if BURN_ROM_PROFILE == 19006
-    jp .target_return
-.else
+.if BURN_ROM_PROFILE != 19006
+.forced_return:
     pop af
     or a
     jr nz,.clear_and_exit
